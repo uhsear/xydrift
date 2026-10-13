@@ -113,10 +113,12 @@ WEB_MERCATOR_RADIUS = 6378137.0
 FILE_CANDIDATES = (GEOJSON_WKID, WEB_MERCATOR_WKID)
 
 # Tolerance --infer-crs uses when none is given, in metres. It has to mean the
-# same distance in every candidate, so it is never in degrees. Half a metre is
-# above a column rounded to 5 decimals of a degree, and below the metre or so
-# between NAD83 and WGS84, which a wider tolerance reports as a tie.
-DEFAULT_INFER_TOLERANCE_METERS = 0.5
+# same distance in every candidate, so it is never in degrees. One metre is
+# above a column rounded to 5 decimals of a degree (up to about 0.56 m in
+# latitude) and above the 0.3 to 0.6 m that ArcGIS Pro's first listed
+# transformation leaves between NAD83 and WGS84. At half a metre a WGS84 row on
+# a NAD83 layer agreed with no candidate, so a mixed layer read as one system.
+DEFAULT_INFER_TOLERANCE_METERS = 1.0
 
 # =============================================================================
 # End of CONFIGURATION.
@@ -705,11 +707,14 @@ def infer(results):
     candidates were given. A row that agrees with exactly one candidate is
     evidence for it. A row that agrees with two is evidence for neither: a
     point at 0, 0 is the same numbers in degrees and in web mercator metres.
+    It still counts against a winner that is not one of the two.
 
     The refusals, in order. Nothing compared. A tie, when most compared rows
     agree with two candidates alike, so the tolerance cannot separate them.
-    A mixed layer, when two candidates each explain rows that no other does,
-    so no one --wkid compares the layer. No candidate explains any row on
+    A mixed layer, when no one candidate agrees with every row that any
+    candidate explains (two candidates each hold rows the other does not, or
+    4326 and 4269 share some rows while 3857 holds the rest), so no one --wkid
+    compares the layer. No candidate explains any row on
     its own. And a minority winner, when the one candidate left explains
     half the compared rows or fewer, because the rest agree with nothing.
     """
@@ -724,11 +729,21 @@ def infer(results):
             owners.setdefault(key, []).append(wkid)
     exclusive = dict((wkid, set()) for wkid in order)
     shared = set()
+    by_signature = {}
     for key, wkids in owners.items():
+        by_signature.setdefault(tuple(wkids), set()).add(key)
         if len(wkids) == 1:
             exclusive[wkids[0]].add(key)
         else:
             shared.add(key)
+    # The rows grouped by the exact set of candidates they agree with, the
+    # biggest group first, then in the order the candidates were given.
+    groups = sorted(by_signature.items(), key=lambda item: (
+        -len(item[1]), [order.index(w) for w in item[0]]))
+    # One candidate that agrees with every row any candidate explains can be
+    # a single --wkid for the layer. With none, the layer is mixed.
+    covered = set(owners)
+    covering = [wkid for wkid in order if agree[wkid] >= covered]
     # Stable, so equal candidates keep the order they were given in.
     ranking = sorted(order, key=lambda w: (-len(exclusive[w]), -len(agree[w])))
     explaining = [wkid for wkid in ranking if exclusive[wkid]]
@@ -742,15 +757,19 @@ def infer(results):
         kind = "tie"
         reason = ("a tie. %d of %d compared rows agree with %s alike. Those "
                   "systems are closer together here than the tolerance, so "
-                  "the columns cannot tell them apart. Tighten --tolerance."
+                  "the columns cannot tell them apart. Tighten --tolerance, "
+                  "or name fewer candidates. Points at 0, 0 agree with "
+                  "both whatever the tolerance."
                   % (len(shared), len(compared),
                      _epsg(w for w in ranking if agree[w] & shared)))
-    elif len(explaining) > 1:
+    elif covered and not covering:
         kind = "mixed"
         reason = ("a mixed layer. %s. One layer holds its columns in more "
                   "than one system, so no single --wkid can check it."
-                  % "; ".join("%d row(s) agree only with EPSG %d"
-                              % (len(exclusive[w]), w) for w in explaining))
+                  % "; ".join("%d row(s) agree only with %s"
+                              % (len(keys), " or ".join(
+                                  "EPSG %d" % w for w in signature))
+                              for signature, keys in groups))
     elif not explaining:
         kind = "none"
         reason = ("no candidate agrees with any compared row on its own. The "
@@ -767,7 +786,8 @@ def infer(results):
         reason = None
         winner = explaining[0]
     return {"ranking": ranking, "agree": agree, "compared": compared,
-            "exclusive": exclusive, "shared": shared, "kind": kind,
+            "exclusive": exclusive, "shared": shared, "groups": groups,
+            "kind": kind,
             "reason": reason, "winner": winner}
 
 
@@ -793,14 +813,13 @@ def describe_inference(found, rows_read, tolerance_text, notes=None,
                  % len(found["shared"]))
     if found["kind"] == "mixed":
         # The rows are the actionable part: they came from somewhere else.
-        for wkid in found["ranking"]:
-            keys = sorted(found["exclusive"][wkid])
-            if not keys:
-                continue
+        for signature, group in found["groups"]:
+            keys = sorted(group)
             shown = ", ".join(printable(labels.get(k, k)) for k in keys[:limit])
             more = len(keys) - limit
-            lines.append("rows that agree only with EPSG %d: OID %s%s" % (
-                wkid, shown, " ... and %d more" % more if more > 0 else ""))
+            lines.append("rows that agree only with %s: OID %s%s" % (
+                " or ".join("EPSG %d" % w for w in signature), shown,
+                " ... and %d more" % more if more > 0 else ""))
     return lines
 
 
@@ -2935,6 +2954,53 @@ def self_test():
               "a file with rows in degrees and rows in web mercator is "
               "refused, and the web mercator rows are named by id  "
               "<-- pinned defect")
+        # One metre of latitude is 1 / 111195 degrees on the WGS84 sphere.
+        north_07 = 0.7 / 111195.0
+        gps_path = point_file("gps.geojson", [
+            (n, -82.0 - n / 100.0, 29.0 + n / 100.0 + north_07,
+             -82.0 - n / 100.0, 29.0 + n / 100.0) for n in (1, 2, 3)] + [
+            (n, web_mercator(-82.0 - n / 100.0, 29.0 + n / 100.0)[0],
+             web_mercator(-82.0 - n / 100.0, 29.0 + n / 100.0)[1],
+             -82.0 - n / 100.0, 29.0 + n / 100.0) for n in range(4, 11)])
+        code, out = run_cli(["--from-geojson", gps_path, "--infer-crs"])
+        check(code == 64 and "a mixed layer" in out
+              and "rows that agree only with EPSG 4326: OID 1, 2, 3" in out,
+              "3 rows 0.7 m off in 4326 and 7 in web mercator are a mixed "
+              "layer at the default tolerance, which is wider than the "
+              "residual of a datum shift, not 3857 with 3 drifted rows  "
+              "<-- pinned defect")
+        anti_path = point_file("anti.geojson", [
+            (1, -180.0, 10.0, 180.0, 10.0),
+            (2, 180.0, 10.0, -179.9999999, 10.0),
+            (3, 179.5, 10.0, 179.5, 10.0)])
+        code, out = run_cli(["--from-geojson", anti_path, "--infer-crs"])
+        check(code == 0 and "rows compared: 3" in out
+              and "are in EPSG 4326." in out and "do not agree" not in out,
+              "a 4326 file with -180 stored against +180 geometry, and the "
+              "reverse, is named 4326, because the file candidate wraps the "
+              "antimeridian  <-- pinned defect")
+
+        def merc_file(name, east):
+            """Ten rows stored east metres east of their web mercator spot."""
+            return point_file(name, [
+                (n, web_mercator(-82.0 - n / 100.0, 29.0 + n / 100.0)[0]
+                 + east, web_mercator(-82.0 - n / 100.0,
+                                      29.0 + n / 100.0)[1],
+                 -82.0 - n / 100.0, 29.0 + n / 100.0) for n in range(1, 11)])
+
+        code, out = run_cli(["--from-geojson", merc_file("m08.geojson", 0.8),
+                             "--infer-crs"])
+        check(code == 0 and "are in EPSG 3857." in out
+              and "do not agree" not in out,
+              "web mercator columns 0.8 m off are inside the 1 m default and "
+              "named 3857, so the file tolerance is 1 m in metres, not less  "
+              "<-- pinned defect")
+        code, out = run_cli(["--from-geojson", merc_file("m12.geojson", 1.2),
+                             "--infer-crs"])
+        check(code == 64 and "no candidate agrees" in out,
+              "web mercator columns 1.2 m off are outside the 1 m default, "
+              "so the file tolerance is 1 m in metres, not more  "
+              "<-- pinned defect")
         code, out = run_cli(["--from-geojson", drift_path, "--infer-crs",
                              "4326,2237"])
         check(code == 64 and "can test only EPSG 4326 and 3857" in out
@@ -3094,6 +3160,21 @@ def self_test():
     stray = infer([(4326, ten, set(range(1, 10))), (2237, ten, {10})])
     check(stray["kind"] == "mixed",
           "one row in another system is enough to make a layer mixed")
+    twins = infer([(4326, ten, {1, 2, 3, 4}), (4269, ten, {1, 2, 3, 4}),
+                   (3857, ten, set(range(5, 11)))])
+    check(twins["kind"] == "mixed" and twins["winner"] is None
+          and "6 row(s) agree only with EPSG 3857; 4 row(s) agree only with "
+          "EPSG 4326 or EPSG 4269" in twins["reason"],
+          "4 rows that two candidates share and 6 rows that only 3857 holds "
+          "are a mixed layer, not a win for 3857  <-- pinned defect")
+    check(infer([(4326, ten, {1, 2, 3, 4}), (4269, ten, {1, 2, 3, 4, 5, 6}),
+                 (3857, ten, set())])["winner"] == 4269,
+          "rows shared with the winner and rows only the winner holds are "
+          "no mix, so the candidate that covers every one is named")
+    check(infer([(4326, ten, {1, 2}), (4269, ten, {1, 2}),
+                 (3857, ten, {3, 4}), (2237, ten, {3, 4})])["kind"]
+          == "mixed",
+          "two groups of shared rows with no candidate in common are mixed")
     check(infer([(4326, ten, set()), (3857, ten, set())])["kind"] == "none",
           "no candidate agreeing with any row is refused")
     minority = infer([(4326, ten, set(range(1, 6))), (3857, ten, set())])
@@ -3128,6 +3209,13 @@ def self_test():
           "more" in mixed_text and "only with EPSG 3857" not in mixed_text,
           "a mixed report names each system's rows, escaped and up to "
           "--limit, and skips a candidate that explains none")
+    twin_text = "\n".join(describe_inference(twins, 10, "1 meters"))
+    check("rows that agree only with EPSG 3857: OID 5, 6, 7, 8, 9, 10"
+          in twin_text
+          and "rows that agree only with EPSG 4326 or EPSG 4269: OID 1, 2, "
+          "3, 4" in twin_text,
+          "a mixed report names the rows of a group that two candidates "
+          "share, which no single candidate owns  <-- pinned defect")
     check("agree only" not in "\n".join(describe_inference(won, 10, "1 feet")),
           "a report that names a system lists no rows")
 
@@ -3180,6 +3268,13 @@ def self_test():
     check(code == 64 and "a tie" in out and "EPSG 4326, EPSG 4269" in out,
           "a NAD83 lon/lat candidate that reads the same as WGS84 here is "
           "refused as a tie  <-- pinned defect")
+    code, out = infer_cli(_infer_stub([4326] * 4 + [3857] * 6),
+                          "4326,4269,3857")
+    check(code == 64 and "a mixed layer" in out
+          and "6 row(s) agree only with EPSG 3857; 4 row(s) agree only with "
+          "EPSG 4326 or EPSG 4269" in out and "result:" not in out,
+          "a layer of 4 rows in 4326 and 6 in 3857 is refused when 4269 is "
+          "on the list too, not named 3857  <-- pinned defect")
     own = _infer_stub([2237] * 3)
     own.layer_wkid = 2237
     code, out = infer_cli(own)

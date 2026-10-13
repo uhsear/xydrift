@@ -21,6 +21,11 @@ because a rule fires on edit and the drifted rows are not being edited.
 This reads the layer, names the rows that actually disagree, and rewrites only those. It can also
 check a GeoJSON export of the layer on a machine with no ArcGIS software. That mode only reads.
 
+The check needs you to say which coordinate system the columns are in, and a wrong answer
+reports every row as drift. `--infer-crs` answers that question first. It tests each candidate
+system against the geometry, ranks them, and names one system. It refuses on a tie, on a layer
+that holds more than one system, and when nothing agrees. It never writes.
+
 ```
 $ python xydrift.py --self-test
 xydrift self-test: no arcpy, no database, no network
@@ -110,6 +115,13 @@ PASS  a file modified before 1970 is still checked  <-- pinned defect
 ...
 PASS  one column named as both X and Y is refused before --apply can write the latitude into it  <-- pinned defect
 ...
+PASS  a 4326 file with -180 stored against +180 geometry, and the reverse, is named 4326, because the file candidate wraps the antimeridian  <-- pinned defect
+PASS  web mercator columns 0.8 m off are inside the 1 m default and named 3857, so the file tolerance is 1 m in metres, not less  <-- pinned defect
+...
+PASS  4 rows that two candidates share and 6 rows that only 3857 holds are a mixed layer, not a win for 3857  <-- pinned defect
+...
+PASS  a layer of 4 rows in 4326 and 6 in 3857 is refused when 4269 is on the list too, not named 3857  <-- pinned defect
+...
 PASS  an arcpy that fails to start without a licence exits 3, not a traceback that exits 1  <-- pinned defect
 ...
 PASS  the real entry point imports arcpy and runs the layer check
@@ -119,7 +131,7 @@ PASS  an exception of the wrong type is a failure, not a pass
 PASS  a run with a failure prints it and exits 1
 PASS  a green run prints the count and exits 0
 --------------------------------------------------------------------
-378 assertions, 0 failed
+444 assertions, 0 failed
 ```
 
 ## Requirements
@@ -134,11 +146,17 @@ Only one mode needs `arcpy`:
 |---|---|---|
 | `--layer` | Yes. Run it with the Python that ships with ArcGIS Pro. | Only with `--apply`. |
 | `--from-geojson` | No. Runs on Linux and Windows. | Never. |
+| `--infer-crs` with `--layer` | Yes, the same as `--layer`. | Never. |
+| `--infer-crs` with `--from-geojson` | No. | Never. |
 | `--self-test` | No. | Only a temp directory, which it deletes again. |
 
 The self-test needs no `arcpy`, no network, no credentials and no geodatabase. It prints the same
-378 assertions, line for line, on Windows with Python 3.13, on Linux with Python 3.12, and on
-Windows with Python 3.9.
+444 assertions on Windows with Python 3.13, on Windows with Python 3.12, on the Python that ships
+with ArcGIS Pro 3.6, and on Linux with Python 3.12. There is no difference between them.
+
+Python 3.9 was not run, because no 3.9 interpreter is installed on the machines used. The file
+parses with `ast.parse(feature_version=(3, 9))`, and it uses no f-string and no syntax from a later
+version. That is a syntax check only.
 
 ```
 git clone https://github.com/uhsear/xydrift.git
@@ -156,6 +174,9 @@ python xydrift.py --layer demo.gdb/Sensors --tolerance 0.5 --tolerance-units met
 python xydrift.py --layer demo.gdb/Sensors --x-field PT_X --y-field PT_Y
 python xydrift.py --layer prod.sde/Sensors --workspace prod.sde --apply
 python xydrift.py --from-geojson sensors.geojson --xy-crs 4326
+python xydrift.py --layer demo.gdb/Sensors --infer-crs
+python xydrift.py --layer demo.gdb/Sensors --infer-crs 4326,2237,3857
+python xydrift.py --from-geojson sensors.geojson --infer-crs
 ```
 
 A real run under ArcGIS Pro 3.6 against a seven row layer. Two points were moved about 11 m
@@ -225,6 +246,141 @@ Every stored coordinate that has a geometry agrees with it.
 The report says "that has a geometry" because one row was not compared. When no row has a
 geometry at all, the run compared nothing, so it says that and exits 64 instead of 0.
 
+### Which system are the columns in? (`--infer-crs`)
+
+Run this before `--wkid` when you do not know the system of the columns. Each candidate is tested
+the same way: the geometry is read in that system, and a row agrees when both columns are within
+the tolerance of it. The report ranks the candidates by the rows that only one of them explains.
+
+- **No list.** A layer tries its own system, then 4326, then 3857 (web mercator). A file tries
+  4326 and 3857. A file cannot reproject, so it can test no other system.
+- **A list.** `--infer-crs 4326,2237,3857` tests exactly those, in that order. A file refuses any
+  code except 4326 and 3857. A layer needs two or more codes.
+- **Tolerance.** The default is 1 meter, and `--tolerance` with `--tolerance-units meters` or
+  `feet` replaces it. It is converted into each candidate's own units, so it means the same
+  distance in all of them. `--tolerance-units degrees` is refused, because a degree is a
+  different distance in every candidate.
+- **Exit codes.** 0 means it named one system. 64 means it refused. 3 means `arcpy` is missing or
+  failed while reading. A refusal prints the table, then the reason on stderr.
+- **Rows compared.** A row counts only when it has a geometry and a number in both columns. The
+  report prints `rows compared`. Read it before you trust a small layer.
+- **Writes.** Nothing. `--apply` is refused with `--infer-crs`. `--workspace` is accepted and
+  ignored. `--wkid` and `--xy-crs` are refused, because this mode finds those answers.
+
+The answers, in the order the tool checks them:
+
+| Answer | When | Exit |
+|---|---|---|
+| nothing compared | no row has a geometry and a number in both columns | 64 |
+| a tie | more than half the compared rows agree with two candidates alike | 64 |
+| a mixed layer | no one candidate agrees with every row that any candidate explains | 64 |
+| none, or a minority | no candidate explains a row alone, or the one that does explains half the rows or fewer | 64 |
+| one system | one candidate explains more than half the rows and covers all of the rest | 0 |
+
+A real run of the file mode, with no `arcpy`. The ten points are synthetic. Eight rows hold
+lon/lat, and two of them were nudged by 0.0001 degrees:
+
+```
+$ python xydrift.py --from-geojson winner.geojson --infer-crs
+source: winner.geojson, file modified 2026-10-13 19:37:30 UTC. A file is a snapshot, not the live layer.
+rows read: 10
+rows compared: 10 (a geometry, and a number in both columns)
+tolerance: 1 meters, converted into each candidate's own units
+
+candidates, ranked by the rows that only they explain:
+  EPSG 4326   agree      8   only this one      8
+  EPSG 3857   agree      0   only this one      0
+rows that agree with more than one candidate: 0
+
+result: the stored columns are in EPSG 4326.
+2 compared row(s) do not agree with EPSG 4326. They have drifted, or hold another system.
+Next: check the file for drift with --xy-crs 4326.
+```
+
+The same ten points with six rows in lon/lat and four in web mercator metres. The tool refuses,
+and names the rows that came from somewhere else:
+
+```
+$ python xydrift.py --from-geojson mixed.geojson --infer-crs
+...
+candidates, ranked by the rows that only they explain:
+  EPSG 4326   agree      6   only this one      6
+  EPSG 3857   agree      4   only this one      4
+rows that agree with more than one candidate: 0
+rows that agree only with EPSG 4326: OID 1, 2, 3, 4, 5, 6
+rows that agree only with EPSG 3857: OID 7, 8, 9, 10
+
+error: no single system can be named: a mixed layer. 6 row(s) agree only with EPSG 4326; 4 row(s) agree only with EPSG 3857. One layer holds its columns in more than one system, so no single --wkid can check it.
+```
+
+The exit code is 64. A file whose six of ten points sit at 0, 0 is refused as a tie, because
+0, 0 is the same pair of numbers in degrees and in web mercator metres. A file whose columns hold
+state plane feet is refused with `no candidate agrees with any compared row on its own`. Both
+were run.
+
+The layer mode under ArcGIS Pro 3.6, on a scratch file geodatabase. `DegreesOnFeet` has its
+geometry in EPSG 2237 (NAD83 Florida East, feet) and WGS84 lon/lat in the columns. The layer's
+own system and WGS84 are on different datums, so the tool reads the 4326 candidate through the
+first transformation that `arcpy.ListTransformations` lists, and prints its name:
+
+```
+$ python xydrift.py --layer demo.gdb/DegreesOnFeet --infer-crs
+rows read: 10
+rows compared: 10 (a geometry, and a number in both columns)
+tolerance: 1 meters, converted into each candidate's own units
+
+candidates, ranked by the rows that only they explain:
+  EPSG 4326   agree     10   only this one     10   (datum transformation WGS_1984_(ITRF00)_To_NAD_1983)
+  EPSG 2237   agree      0   only this one      0
+  EPSG 3857   agree      0   only this one      0   (datum transformation WGS_1984_(ITRF00)_To_NAD_1983)
+rows that agree with more than one candidate: 0
+
+result: the stored columns are in EPSG 4326.
+Next: check the layer for drift with --wkid 4326.
+```
+
+`MixedOnFeet` is the same layer with six rows in feet and four in lon/lat. It is refused as a mixed
+layer, exit 64, and the report names OID 1 to 6 for EPSG 2237 and OID 7 to 10 for EPSG 4326.
+`FeetInDegrees` has lon/lat geometry and state plane feet in the columns. With no list it is
+refused, because feet are on neither default candidate. With `--infer-crs 4326,2237,3857` it
+names EPSG 2237. All three were run.
+
+To rebuild these layers, run this with the Python that ships with ArcGIS Pro:
+
+```python
+import arcpy
+s4326, s2237 = arcpy.SpatialReference(4326), arcpy.SpatialReference(2237)
+pts = [(-82.10 + 0.01 * i, 29.20 + 0.013 * i) for i in range(10)]
+def to2237(lon, lat):
+    g = arcpy.PointGeometry(arcpy.Point(lon, lat), s4326)
+    p = g.projectAs(s2237, "WGS_1984_(ITRF00)_To_NAD_1983").firstPoint
+    return p.X, p.Y
+arcpy.management.CreateFileGDB(".", "demo.gdb")
+def make(name, sr, rows):
+    arcpy.management.CreateFeatureclass("demo.gdb", name, "POINT", spatial_reference=sr)
+    for f in ("X", "Y"):
+        arcpy.management.AddField("demo.gdb/" + name, f, "DOUBLE")
+    with arcpy.da.InsertCursor("demo.gdb/" + name, ["SHAPE@XY", "X", "Y"]) as c:
+        for r in rows:
+            c.insertRow(list(r))
+make("FeetInDegrees", s4326, [((lon, lat),) + to2237(lon, lat) for lon, lat in pts])
+make("DegreesOnFeet", s2237, [(to2237(lon, lat), lon, lat) for lon, lat in pts])
+make("MixedOnFeet", s2237, [(to2237(lon, lat),) + to2237(lon, lat) for lon, lat in pts[:6]]
+     + [(to2237(lon, lat), lon, lat) for lon, lat in pts[6:]])
+```
+
+The file fixtures come from the module's own `web_mercator` function:
+
+```python
+import json, xydrift
+pts = [(-82.10 + 0.01 * i, 29.20 + 0.013 * i) for i in range(10)]
+rows = [p + p for p in pts[:6]] + [xydrift.web_mercator(*p) + p for p in pts[6:]]
+json.dump({"type": "FeatureCollection", "features": [
+    {"type": "Feature", "id": i, "geometry": {"type": "Point", "coordinates": [lon, lat]},
+     "properties": {"X": x, "Y": y}} for i, (x, y, lon, lat) in enumerate(rows, 1)]},
+    open("mixed.geojson", "w"))
+```
+
 ### A GeoJSON file, with no ArcGIS software
 
 The same seven points, exported from the demo layer before the resync by the ArcGIS Pro 3.6
@@ -270,25 +426,28 @@ error: --xy-crs 2237: GeoJSON geometry is always WGS84 lon/lat (EPSG:4326), and 
 |---|---|---|
 | `--layer` | none | Point feature class to check. Needs `arcpy`. |
 | `--from-geojson` | none | GeoJSON file of points to check instead of a layer. Needs no `arcpy`. |
-| `--xy-crs` | none | EPSG code of the stored columns in a GeoJSON file. Required with `--from-geojson`. Only `4326` is accepted. |
+| `--xy-crs` | none | EPSG code of the stored columns in a GeoJSON file. Required with `--from-geojson`, except with `--infer-crs`, which refuses it. Only `4326` is accepted. |
+| `--infer-crs` | off | Find the system of the stored columns. Give `--infer-crs` alone for the defaults, or a comma list such as `--infer-crs 4326,2237,3857`. Never writes. |
 | `--x-field` | `X` | Stored longitude or easting column. |
 | `--y-field` | `Y` | Stored latitude or northing column. |
-| `--tolerance` | `1e-06` degrees | Largest difference that is not drift. Required for a projected layer. |
+| `--tolerance` | `1e-06` degrees, or `1` meter with `--infer-crs` | Largest difference that is not drift. Required for a projected layer. |
 | `--tolerance-units` | the layer's own | `degrees`, `meters` or `feet`. |
 | `--wkid` | `4326` | Coordinate system the stored columns of a layer are in. |
-| `--workspace` | none | Geodatabase to open an edit session on. Needed for a versioned class. |
+| `--workspace` | none | Geodatabase to open an edit session on. Needed for a versioned class. Ignored with `--infer-crs`. |
 | `--limit` | `10` | Rows listed before the report counts the rest. |
 | `--apply` | off | Write the resynced coordinates to a layer. Without it nothing is written. |
 | `--self-test` | off | Run the offline assertions and exit. |
 
 Give `--layer` or `--from-geojson`, not both. `--apply`, `--workspace` and a `--wkid` other than
-4326 are refused with `--from-geojson`, and `--xy-crs` is refused with `--layer`. In both modes,
+4326 are refused with `--from-geojson`, and `--xy-crs` is refused with `--layer`. `--infer-crs`
+refuses `--apply`, a `--wkid` other than 4326, `--xy-crs` and `--tolerance-units degrees`. In both modes,
 `--x-field` and `--y-field` must name two different columns. With one column named twice,
 `--apply` would write the latitude over the longitude.
 
 Exit codes: 0 no drift or the resync finished, 1 drift found and not written, 2 the resync failed
 part way, 3 `arcpy` is missing, cannot start without a licence, or failed while reading and
 nothing was written, 64 usage error, refused input, or no row had a geometry to compare.
+`--infer-crs` exits 0 when it names one system, 64 when it refuses, and 3 when `arcpy` fails.
 `--from-geojson` never exits 2 or 3, because it never writes and never imports `arcpy`. A `--layer` run without `arcpy` prints the Pro interpreter path and exits 3, not 1, so a
 scheduled check under the wrong Python does not report drift every night.
 
@@ -327,8 +486,9 @@ scheduled check under the wrong Python does not report drift every night.
   The extent is stored metadata, so reading it costs no extra pass over the rows. It is projected
   because Describe reports it in the layer's own system. A lon/lat layer whose Single columns
   hold state plane feet read as magnitude 82 and passed the check, and every row read as drift.
-  Under ArcGIS Pro 3.6, that layer is now refused at a tolerance of 0.01 ft, and it runs clean at
-  0.2 ft.
+  Under ArcGIS Pro 3.6, that layer is refused at 0.01 ft and also at 0.2 ft, because the Single
+  step near 180 is `1.5e-05` degrees and 0.2 ft is `5.5e-07` degrees. A projected layer in
+  EPSG 2237 with Single feet columns runs clean at 0.2 ft.
 - **A row with no geometry.** Its stored coordinates are left exactly as they are. A
   recalculation that starts from the geometry nulls them, and that row then has no coordinate at
   all. The report counts these rows whether or not anything drifted. A geometry coordinate that
@@ -351,6 +511,26 @@ scheduled check under the wrong Python does not report drift every night.
 - **The writing cursor.** The update cursor opens on the OID and the two columns, and never on a
   geometry token. The geometry is read by a separate cursor. A rounded geometry written back
   would move the point this tool exists to trust.
+
+### In `--infer-crs`
+
+- **Rows that agree with two candidates.** A row at 0, 0 is the same pair of numbers in degrees and
+  in web mercator metres. Such a row is evidence for neither, and it counts against a winner that
+  is not one of the two.
+- **A mixed layer.** The tool refuses unless one candidate agrees with every row that any
+  candidate explains. Six rows in feet and four in degrees are refused. So are four rows that
+  EPSG 4326 and 4269 share beside six that only 3857 holds.
+- **A tie.** When more than half the compared rows agree with two candidates alike, the columns
+  cannot tell the two apart, and no winner is named.
+- **The default tolerance of 1 meter.** At half a meter, a WGS84 column on a NAD83 layer agreed
+  with no candidate under ArcGIS Pro 3.6, because the first listed transformation leaves a
+  residual of about 0.3 m east-west and 0.6 m north-south. A mixed layer then read as one system.
+  A column rounded to 5 decimals of a degree can be 0.56 m off in latitude. One meter covers both.
+- **The antimeridian.** The 4326 candidate wraps at the seam, and the 3857 candidate does not.
+- **A column type.** A String column is refused. A Single column is refused when its step is
+  coarser than the tolerance in a candidate. At the default 1 meter, that refuses a Single
+  lon/lat column for the 4326 candidate.
+- **Nothing is written.** No cursor is opened for writing, and the self-test asserts it.
 
 ### In a GeoJSON file
 
@@ -418,6 +598,36 @@ sit on the antimeridian it measures 360 degrees of drift for each, where this to
 clean. On the same seven points reprojected to state plane feet, it flags all six rows that have a
 geometry, and nothing says why. This tool refuses that file and names the reason.
 
+For `--infer-crs`, a search of GitHub repositories for `infer crs`, `guess epsg coordinates`,
+`crs detection coordinates` and `detect coordinate reference system` found no tool that ranks
+candidate systems from stored coordinate columns. That is a search of repository names and
+descriptions on 2026-10-13, not proof that none exists. The usual way to do this by hand is to
+reproject the geometry into each guess with `pyproj` or `ogr2ogr -t_srs`, and to compare with the
+columns yourself. That works, and it gives you full control of the transformation. It gives no
+ranking, no refusal on a tie, and no check that one layer holds two systems.
+
+## Sources
+
+The behaviours this tool relies on, from the documentation:
+
+- `arcpy.da.SearchCursor` takes `spatial_reference`, which projects the feature, and
+  `datum_transformation`.
+  [SearchCursor](https://doc.esri.com/en/arcgis-pro/latest/arcpy/data-access/searchcursor-class.html)
+- `arcpy.ListTransformations` returns a list sorted by overlap with the areas of use, and the
+  first item is usually the most appropriate. The tool uses the first.
+  [ListTransformations](https://doc.esri.com/en/arcgis-pro/latest/arcpy/functions/listtransformations.html)
+- `Extent.projectAs(spatial_reference, {transformation_name})` returns the projected geometry.
+  [Extent](https://doc.esri.com/en/arcgis-pro/latest/arcpy/classes/extent.html)
+- `SpatialReference.factoryCode` is the WKID. The page does not say what it holds for an unknown
+  system. The tool treats 0 as no candidate, and that case was exercised only through a stub.
+  [SpatialReference](https://doc.esri.com/en/arcgis-pro/latest/arcpy/classes/spatialreference.html)
+- EPSG:3857 is the Popular Visualisation Pseudo Mercator method, EPSG method 1024, on a sphere of
+  the WGS84 semi-major axis. See [epsg.io/3857](https://epsg.io/3857) and
+  [PROJ webmerc](https://proj.org/en/stable/operations/projections/webmerc.html). The tool's
+  closed-form arithmetic matches PROJ 9.8.1 to a micrometre in the self-test.
+- GeoJSON positions are longitude then latitude on WGS 84, and the `crs` member was removed.
+  [RFC 7946](https://www.rfc-editor.org/rfc/rfc7946#section-4)
+
 ## Limits
 
 - It never moves a point. It only writes the two attribute columns, and only on the rows that
@@ -458,6 +668,55 @@ geometry, and nothing says why. This tool refuses that file and names the reason
 - The OID in a file report is the feature's `id` member, including an `id` of 0. When a feature
   has none, it is the feature's 1-based position in the file.
 - The whole file is parsed into memory, like the plans.
+- `--infer-crs` has no minimum for the rows it compares. A layer where only 1 of 10,000 rows has
+  both columns filled still names a system and exits 0. The report prints `rows compared`, so read
+  that number first. One agreeing row is weak evidence.
+- A single stray row that agrees only with a second candidate is enough for a mixed refusal on a
+  layer of thousands of rows. For example, 19 rows in 4326 and one in 3857 are refused, and the
+  stray row is listed by OID. This is deliberate and conservative.
+- A winner can still leave rows unexplained. If 6 of 10 compared rows agree with one candidate
+  and 4 agree with none, the tool names that candidate and prints `4 compared row(s) do not agree`.
+  Those rows have drifted, or hold a system that is not on the list. The tool cannot tell which.
+- A refusal exits 64, the same code as a usage error, a missing layer or an unreadable file. A
+  scheduler cannot tell `the columns are ambiguous` from `the input was bad` by the code alone.
+  Read stderr.
+- The default candidates are the layer's own system, 4326 and 3857. Columns in any other system,
+  such as state plane feet on a layer stored in 4326, are refused as `none` unless you list the
+  code. A file can test only 4326 and 3857.
+- Columns stored latitude first are refused as `no candidate agrees`. They are not diagnosed as a
+  swap.
+- The tolerance in meters is converted per candidate. For 3857 away from the equator, a meter of
+  web mercator is less than a meter on the ground, so the effective tolerance there is slightly
+  tighter than stated.
+- The 3857 candidate is never wrapped at the antimeridian. A web mercator column that holds
+  +20037508.34 against a geometry at longitude -180 reads as a disagreement.
+- Points at or near 0, 0 agree with both 4326 and 3857, and a file with mostly such points is
+  refused as a tie. A tighter `--tolerance` does not separate them.
+- When the default Pro transformation between NAD83 and WGS84 is a null shift, `--infer-crs
+  4326,4269` always reports a tie. The tool cannot tell those two apart. When a third candidate
+  sits beside them, the outcome follows the first transformation that Pro lists.
+- A column rounded to 5 decimals of a degree can be 0.56 m off in latitude. Most such rows pass
+  the 1 meter default. A column rounded to 4 decimals is refused unless you widen `--tolerance`.
+  Rows beyond the tolerance are reported as drifted.
+- One bad candidate stops the run. A Single column that fails the precision check in one
+  candidate aborts the whole inference with exit 64, and the other candidates are not ranked. The
+  message names the column and the candidate. The tool does not skip it.
+- A misspelled or unknown EPSG code on a layer, such as `2237,999999`, exits 3 with `reading ...
+  failed`. Exit 3 is also the code for a missing or unlicensed `arcpy`.
+- `--workspace` is accepted and ignored with `--infer-crs`, because nothing is edited.
+- When the winner is a projected system, the `Next: ... --wkid N` line does not say that a
+  projected layer also needs `--tolerance`. The suggested command is refused the first time.
+- The layer-mode error lines print the raw layer path and the `arcpy` message. Do not put a token in
+  a service URL that you pass as `--layer`. A database login failure can name the account if
+  `arcpy` does. A non-ASCII path on a `cp1252` console can end in a `UnicodeEncodeError`.
+- A report piped into a program that closes early, such as `| head`, can raise `BrokenPipeError`
+  and exit 1 or 120 instead of the documented code.
+- With `--limit 0`, a mixed report prints `OID  ... and 5 more` with an empty list.
+- `--infer-crs` on a layer was run for real only against file geodatabases under ArcGIS Pro 3.6.
+  It was not run against an enterprise geodatabase or a hosted layer. A hosted layer may report
+  factoryCode 102100 instead of 3857, and that was not tried.
+- Not exercised here: Python 3.9, and a GDAL run for this version. The GDAL 3.12.4 results
+  quoted above were measured earlier and were not repeated.
 - Branch coverage of the self-test is 100 percent, measured with coverage.py 7.16.1 on
   Python 3.13. The self-test imports `arcpy` through a stub, runs the file mode with `arcpy` made
   unimportable, re-imports its own module, and makes its own harness fail on purpose, so no line
